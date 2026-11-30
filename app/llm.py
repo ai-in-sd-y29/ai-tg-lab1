@@ -10,6 +10,7 @@ from typing import Protocol
 import aiohttp
 
 from app.config import Settings
+from app.tracing import span, usage
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +95,37 @@ class LLMClient:
         except (KeyError, IndexError, TypeError):
             raise LLMError("transport_or_format") from None
 
+    async def structured(self, messages, temperature, contract):
+        data = await self.generate(messages, temperature, contract=contract)
+        try:
+            choice = data["choices"][0]
+            if choice["finish_reason"] != "stop":
+                raise LLMError("incomplete_response")
+            return contract.model_validate_json(choice["message"]["content"], strict=True)
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise LLMError("invalid_decision") from None
+
     async def generate(
-        self, messages: list[dict], temperature: float, tools=None, reply_schema: bool = False
+        self,
+        messages: list[dict],
+        temperature: float,
+        tools=None,
+        reply_schema: bool = False,
+        contract=None,
+    ) -> dict:
+        model = "/".join(self.settings.llm_model.rsplit("/", 2)[-2:])
+        with span("llm", "completion", model_name=model) as stage:
+            data = await self._generate(messages, temperature, tools, reply_schema, contract)
+            usage(stage, data)
+            return data
+
+    async def _generate(
+        self,
+        messages: list[dict],
+        temperature: float,
+        tools=None,
+        reply_schema: bool = False,
+        contract=None,
     ) -> dict:
         if self.session is None:
             self.session = aiohttp.ClientSession(
@@ -122,12 +152,14 @@ class LLMClient:
         if reply_schema:
             from app.agent import TextDecision
 
+            contract = TextDecision
+        if contract is not None:
             payload["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
-                    "name": "agent_reply",
+                    "name": contract.__name__,
                     "strict": True,
-                    "schema": TextDecision.model_json_schema(),
+                    "schema": contract.model_json_schema(),
                 },
             }
         try:

@@ -12,12 +12,22 @@ from pydantic import ValidationError
 
 from app.config import Settings
 from app.db import create_pool
-from app.lab2_models import INPUT_MODELS, OUTPUT_MODELS, AgentError
+from app.lab2_models import INPUT_MODELS, OUTPUT_MODELS, AgentError, Place, WeatherArgs
 from app.lab2_repository import AgentRepository
+from app.materials import MaterialService, MaterialsResult, SearchArgs
 from app.mcp_auth import verify_capability
 from app.tool_services import ScheduleService, WeatherService
 
+
+class WeatherInput(WeatherArgs):
+    location: Place | None = None
+
+
+TOOL_INPUTS = {**INPUT_MODELS, "search_materials": SearchArgs, "get_weather": WeatherInput}
+TOOL_OUTPUTS = {**OUTPUT_MODELS, "search_materials": MaterialsResult}
+
 DESCRIPTIONS = {
+    "search_materials": "Поиск по локальным учебным материалам. Только чтение.",
     "get_weather": "Текущая погода, температура, ветер и условия в городе. "
     "Также для вопроса о зонте. city: именительный падеж; если указана страна, "
     "сохраняй её через запятую. При выборе из вариантов обязательно сохрани также выбранную "
@@ -31,6 +41,12 @@ DESCRIPTIONS = {
 }
 
 TOOL_PRESENTATIONS = {
+    "search_materials": {
+        "title": "Учебные материалы",
+        "icon": "📖",
+        "summary": "Поиск определений и примеров в конспектах.",
+        "example": "По учебным материалам объясни назначение MCP.",
+    },
     "get_weather": {
         "title": "Погода",
         "icon": "🌦️",
@@ -59,8 +75,8 @@ def tool_definitions() -> list[types.Tool]:
             title=TOOL_PRESENTATIONS[name]["title"],
             description=description,
             meta={"ui": TOOL_PRESENTATIONS[name]},
-            input_schema=INPUT_MODELS[name].model_json_schema(),
-            output_schema=OUTPUT_MODELS[name].model_json_schema(),
+            input_schema=TOOL_INPUTS[name].model_json_schema(),
+            output_schema=TOOL_OUTPUTS[name].model_json_schema(),
             annotations=types.ToolAnnotations(
                 read_only_hint=name != "add_reminder", destructive_hint=False, idempotent_hint=True
             ),
@@ -72,6 +88,8 @@ def tool_definitions() -> list[types.Tool]:
 def make_server(settings: Settings, secret: str, *, weather=None, schedule=None, repository=None):
     weather = weather or WeatherService(settings.weather_timeout)
     schedule = schedule or ScheduleService(settings.schedule_path, settings.schedule_timezone)
+
+    materials = MaterialService()
 
     @asynccontextmanager
     async def lifespan(server):
@@ -91,11 +109,17 @@ def make_server(settings: Settings, secret: str, *, weather=None, schedule=None,
 
     async def call_tool(ctx, params):
         try:
-            if params.name not in INPUT_MODELS:
+            if params.name not in TOOL_INPUTS:
                 raise AgentError("unknown_tool")
-            args = INPUT_MODELS[params.name].model_validate(params.arguments or {}, strict=True)
+            args = TOOL_INPUTS[params.name].model_validate(params.arguments or {}, strict=True)
             if params.name == "get_weather":
-                result = await weather.weather(args.city)
+                result = (
+                    await weather.weather(args.city, args.location)
+                    if args.location
+                    else await weather.weather(args.city)
+                )
+            elif params.name == "search_materials":
+                result = materials.search(args)
             elif params.name == "get_schedule":
                 result = schedule.day(args.date)
             else:
@@ -120,22 +144,31 @@ def make_server(settings: Settings, secret: str, *, weather=None, schedule=None,
         return types.ListResourcesResult(
             resources=[
                 types.Resource(
+                    uri="materials://catalog",
+                    name="Каталог учебных материалов",
+                    mime_type="application/json",
+                ),
+                types.Resource(
                     uri="schedule://current-week",
                     name="Расписание текущей недели",
                     mime_type="application/json",
-                )
+                ),
             ]
         )
 
     async def read_resource(ctx, params):
-        if str(params.uri) != "schedule://current-week":
+        if str(params.uri) == "schedule://current-week":
+            content = schedule.week()
+        elif str(params.uri) == "materials://catalog":
+            content = materials.catalog()
+        else:
             raise ValueError("unknown_resource")
         return types.ReadResourceResult(
             contents=[
                 types.TextResourceContents(
                     uri=params.uri,
                     mime_type="application/json",
-                    text=schedule.week().model_dump_json(),
+                    text=content.model_dump_json(),
                 )
             ]
         )

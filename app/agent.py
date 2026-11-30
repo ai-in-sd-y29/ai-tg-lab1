@@ -85,6 +85,7 @@ class TextDecision(StrictModel):
 class AgentReply:
     text: str
     action_id: str | None = None
+    status: str = "success"
 
 
 def prompt(mode: str, now: datetime, zone: str | None):
@@ -104,8 +105,18 @@ def prompt(mode: str, now: datetime, zone: str | None):
 
 
 class Agent:
-    def __init__(self, dialogue, repository, gateway, clock=None):
+    def __init__(
+        self,
+        dialogue,
+        repository,
+        gateway,
+        clock=None,
+        instructions="",
+        missing_data_clarification=None,
+    ):
         self.dialogue, self.repository, self.gateway = dialogue, repository, gateway
+        self.instructions = instructions
+        self.missing_data_clarification = missing_data_clarification
         self.clock = clock or (lambda: datetime.now(UTC))
 
     async def tools(self):
@@ -189,7 +200,7 @@ class Agent:
             ]
             s = self.dialogue.settings
             messages = build_context(
-                prompt(profile.mode, self.clock(), zone),
+                prompt(profile.mode, self.clock(), zone) + self.instructions,
                 history,
                 text,
                 s.history_max_messages,
@@ -210,10 +221,21 @@ class Agent:
                         decision = TextDecision.model_validate_json(message.get("content") or "")
                     except (ValidationError, TypeError):
                         raise LLMError("invalid_decision") from None
+                    if (
+                        tool is None
+                        and decision.action == "respond"
+                        and self.missing_data_clarification
+                    ):
+                        decision = TextDecision(
+                            action="clarify", text=self.missing_data_clarification
+                        )
                     action = decision.action if tool is None else "call_tool"
                     if decision.action == "clarify" and tool is None:
                         reason = "Нужны дополнительные данные"
-                    reply = AgentReply(decision.text)
+                    reply = AgentReply(
+                        decision.text,
+                        status="needs_clarification" if decision.action == "clarify" else "success",
+                    )
                     break
                 if not isinstance(proposed, list) or not proposed:
                     raise AgentError("invalid_arguments")
@@ -242,7 +264,7 @@ class Agent:
                         parsed = INPUT_MODELS[tool].model_validate(args, strict=True)
                     except (ValidationError, KeyError):
                         raise AgentError("invalid_arguments") from None
-                    args = parsed.model_dump()
+                    args = parsed.model_dump(exclude_none=True)
                     if tool == "add_reminder":
                         if len(proposed) != 1:
                             raise AgentError("invalid_arguments")
@@ -263,6 +285,7 @@ class Agent:
                             f"Время: {saved_time.isoformat()} ({prepared['timezone']})\n"
                             "Подтверждение действует 5 минут.",
                             str(prepared["id"]),
+                            "pending_confirmation",
                         )
                         break
                     reason = "Нужны актуальные данные инструмента"
@@ -277,7 +300,12 @@ class Agent:
                                 f"• {c['name']}, {c['country']}, {c['admin1']}"
                                 for c in result["candidates"]
                             )
-                        reply = AgentReply(response)
+                        reply = AgentReply(
+                            response,
+                            status="not_found"
+                            if result["status"] == "not_found"
+                            else "needs_clarification",
+                        )
                         reason = "Неоднозначное название города или город не найден"
                         break
                     if tool == "get_weather":
@@ -314,7 +342,8 @@ class Agent:
             outcome = str(exc)
             reason = "Действие остановлено программной проверкой"
             return AgentReply(
-                ERRORS.get(str(exc), "Не удалось выполнить действие. Уточните запрос.")
+                ERRORS.get(str(exc), "Не удалось выполнить действие. Уточните запрос."),
+                status="failed",
             )
         except LLMError:
             outcome = "llm_failure"

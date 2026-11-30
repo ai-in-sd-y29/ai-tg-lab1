@@ -11,6 +11,7 @@ from app.agent import ERRORS, Agent
 from app.dialogue import TEMPERATURES, ContextTooLarge, Dialogue
 from app.lab2_models import AgentError, timezone_name
 from app.llm import LLMError
+from app.notification_settings import NotificationSettings
 from app.prompts import MODE_NAMES
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,11 @@ HELP = (
     "🕒 Часовой пояс для напоминаний\n"
     "/timezone — посмотреть текущий часовой пояс\n"
     "/timezone Europe/Moscow — выбрать московское время\n\n"
+    "🔔 Сводка, напоминания и трассы\n"
+    "/city Воронеж, Россия — выбрать город\n"
+    "/briefing_on · /briefing_off — сводка в 08:00\n"
+    "/notifications — настройки\n"
+    "/trace last — этапы последнего запроса\n\n"
     "💬 Начни с обычного сообщения\n"
     "«Объясни, как работают списки в Python»."
 )
@@ -58,17 +64,40 @@ def split_text(text: str, limit: int = 4096) -> list[str]:
     return chunks
 
 
+def confirmation_markup(prefix, action_id):
+    identity = action_id.replace("-", "")
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Подтвердить", callback_data=f"{prefix}:y:{identity}"),
+                InlineKeyboardButton(text="Отменить", callback_data=f"{prefix}:n:{identity}"),
+            ]
+        ]
+    )
+
+
 async def handle_text(
     message: Message,
     dialogue: Dialogue,
     agent: Agent | None = None,
     event_update: Update | None = None,
+    notification_settings: NotificationSettings | None = None,
 ) -> None:
     text = message.text or ""
     chat_id = message.chat.id
     markup = None
     async with dialogue.user(chat_id):
         try:
+            if notification_settings:
+                if (
+                    message.chat.type != "private"
+                    or message.from_user is None
+                    or message.from_user.id != chat_id
+                ):
+                    return
+                await notification_settings.storage.remember_private_chat(
+                    message.from_user.id, chat_id
+                )
             await dialogue.repository.profile(chat_id)
             if text.startswith("/"):
                 command, _, argument = text.partition(" ")
@@ -95,6 +124,11 @@ async def handle_text(
                         f"Модель: {dialogue.settings.llm_model}\n"
                         f"Температура: {profile.temperature:.1f}"
                     )
+                elif notification_settings and command in notification_settings.COMMANDS:
+                    reply = await notification_settings.run(command, message.from_user.id, argument)
+                    response = reply.text
+                    if reply.action_id:
+                        markup = confirmation_markup("city", reply.action_id)
                 elif agent and command == "/tools":
                     response = await agent.tools()
                 elif agent and command == "/why":
@@ -128,19 +162,7 @@ async def handle_text(
                         )
                         response = reply.text
                         if reply.action_id:
-                            identity = reply.action_id.replace("-", "")
-                            markup = InlineKeyboardMarkup(
-                                inline_keyboard=[
-                                    [
-                                        InlineKeyboardButton(
-                                            text="Подтвердить", callback_data=f"l2:y:{identity}"
-                                        ),
-                                        InlineKeyboardButton(
-                                            text="Отменить", callback_data=f"l2:n:{identity}"
-                                        ),
-                                    ]
-                                ]
-                            )
+                            markup = confirmation_markup("l2", reply.action_id)
                     else:
                         completion = await dialogue.answer(chat_id, text)
                         response = completion.text
@@ -165,7 +187,12 @@ async def handle_text(
                 await message.answer(part, parse_mode=None)
 
 
-async def handle_confirmation(query: CallbackQuery, dialogue: Dialogue, agent: Agent) -> None:
+async def handle_confirmation(
+    query: CallbackQuery,
+    dialogue: Dialogue,
+    agent: Agent,
+    notification_settings: NotificationSettings | None = None,
+) -> None:
     if (
         not isinstance(query.message, Message)
         or query.message.chat.type != "private"
@@ -179,7 +206,12 @@ async def handle_confirmation(query: CallbackQuery, dialogue: Dialogue, agent: A
         return
     async with dialogue.user(query.from_user.id):
         try:
-            response = await agent.confirm(query.from_user.id, data[2], cancel=data[1] == "n")
+            if data[0] == "city" and notification_settings:
+                response = await notification_settings.confirm_city(
+                    query.from_user.id, data[2], data[1] == "y"
+                )
+            else:
+                response = await agent.confirm(query.from_user.id, data[2], cancel=data[1] == "n")
         except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError):
             response = DB_FAILURE
         for part in split_text(response):
@@ -189,5 +221,5 @@ async def handle_confirmation(query: CallbackQuery, dialogue: Dialogue, agent: A
 def create_router() -> Router:
     router = Router(name="assistant")
     router.message.register(handle_text, F.chat.type == "private", F.text)
-    router.callback_query.register(handle_confirmation, F.data.startswith("l2:"))
+    router.callback_query.register(handle_confirmation, F.data.startswith(("l2:", "city:")))
     return router

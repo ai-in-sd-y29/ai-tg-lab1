@@ -264,7 +264,12 @@ async def test_lab2_real_stdio_mcp_with_postgres(database):
         async with Client(server_parameters(settings, secret), read_timeout_seconds=10) as client:
             gateway = ToolGateway(client, secret, 10)
             await gateway.discover()
-            assert len(gateway.tools) == 3
+            assert set(gateway.tools) == {
+                "get_weather",
+                "get_schedule",
+                "add_reminder",
+                "search_materials",
+            }
             resource = await client.read_resource("schedule://current-week")
             assert len(json.loads(resource.contents[0].text)["days"]) == 7
             result = await gateway.call("get_schedule", {"date": "2026-11-09"})
@@ -283,5 +288,147 @@ async def test_lab2_real_stdio_mcp_with_postgres(database):
             assert sum(r["created"] for r in results) == 1
             assert results[0]["id"] == results[1]["id"]
             assert await pool.fetchval("SELECT count(*) FROM lab2_reminders") == 1
+    finally:
+        await pool.close()
+
+
+async def test_lab3_postgres_jobs_retries_restart_and_trace_privacy(database):
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import AsyncMock
+
+    from aiogram.exceptions import TelegramForbiddenError, TelegramNetworkError
+    from aiogram.methods import SendMessage
+
+    from app.lab2_models import Place, ReminderArgs
+    from app.lab2_repository import AgentRepository
+    from app.lab3_repository import Lab3Repository
+    from app.notifications import NotificationWorker
+    from app.tracing import Trace, span
+
+    settings, _, _, _ = database
+    pool = await create_pool(settings)
+    base = datetime(2027, 1, 4, 5, tzinfo=UTC)
+    now = base
+    try:
+        actions = AgentRepository(pool, lambda: now)
+        storage = Lab3Repository(pool)
+        await actions.initialize()
+        await storage.initialize()
+        await storage.remember_private_chat(11, 33)
+        await storage.remember_private_chat(22, 44)
+        await actions.set_timezone(11, "Europe/Moscow")
+        assert not await storage.set_briefing(11, True)
+        place = Place(
+            name="Воронеж",
+            country="Россия",
+            admin1="Воронежская область",
+            latitude=51.67,
+            longitude=39.18,
+        )
+        nonce = await storage.propose_city(11, place, now)
+        assert not (await storage.preferences(11))["city"]
+        pending = await storage.pending_city(11, nonce, now)
+        assert pending == place.model_dump(include={"name", "country", "admin1"})
+        assert not await storage.confirm_city(22, nonce, now, place)
+        assert await storage.confirm_city(11, nonce, now, place)
+        assert await storage.set_briefing(11, True)
+
+        async def make_reminder(update, due):
+            args = ReminderArgs(text="Личный текст", remind_at=due.isoformat())
+            action = await actions.prepare(11, update, args, "Europe/Moscow")
+            await actions.confirm(11, str(action["id"]))
+            return (await actions.complete(str(action["id"]), args)).id
+
+        deadlines = [base + timedelta(minutes=n) for n in (1, 2, 3, 4, 5)]
+        from zoneinfo import ZoneInfo
+
+        keys = [
+            await make_reminder(i, due.astimezone(ZoneInfo("Europe/Moscow")))
+            for i, due in enumerate(deadlines, 1)
+        ]
+
+        async def outcome(key):
+            return await pool.fetchval("SELECT status FROM lab3_outbox WHERE event_key=$1", key)
+
+        await storage.queue_reminders(now)
+        assert await pool.fetchval("SELECT count(*) FROM lab3_outbox") == 0
+        now = deadlines[0]
+        await asyncio.gather(storage.queue_reminders(now), storage.queue_reminders(now))
+        await storage.queue_reminders(now)
+        await storage.queue_reminders(now)
+        assert await pool.fetchval("SELECT count(*) FROM lab3_outbox") == 1
+        claim_a, claim_b = await asyncio.gather(storage.claim(now), storage.claim(now))
+        assert len(claim_a) + len(claim_b) == 1
+        claimed = (claim_a or claim_b)[0]
+        assert not await storage.claim(now)
+
+        # Незавершённая аренда переживает остановку процесса.
+        now = deadlines[0] + timedelta(minutes=2)
+        send = AsyncMock()
+        await pool.close()
+        pool = await create_pool(settings)
+        storage = Lab3Repository(pool)
+        worker = NotificationWorker(storage, None, send, lambda: now)
+        (reclaimed,) = await storage.claim(now)
+        assert reclaimed["id"] == claimed["id"] and reclaimed["attempts"] == 2
+        await worker.deliver(reclaimed)
+        assert await outcome(keys[0]) == "sent"
+        assert send.await_args.args[0] == 33 and "задержкой" in send.await_args.args[1]
+
+        method = SendMessage(chat_id=33, text="test")
+        now = deadlines[2]
+        await storage.queue_reminders(now)
+        jobs = {str(job["id"]): job for job in await storage.claim(now)}
+        send.side_effect = TelegramNetworkError(method=method, message="temporary")
+        await worker.deliver(jobs[keys[1]])
+        assert await outcome(keys[1]) == "pending"
+        send.side_effect = TelegramForbiddenError(method=method, message="permanent")
+        await worker.deliver(jobs[keys[2]])
+        assert await outcome(keys[2]) == "failed"
+        now += timedelta(seconds=5)
+        (retry,) = await storage.claim(now)
+        send.side_effect = TelegramNetworkError(method=method, message="temporary")
+        await worker.deliver(retry)
+        now += timedelta(seconds=15)
+        (retry,) = await storage.claim(now)
+        await worker.deliver(retry)
+        assert await outcome(keys[1]) == "failed"
+
+        now = deadlines[3] + timedelta(minutes=15)
+        await storage.queue_reminders(now)
+        jobs = {str(job["id"]): job for job in await storage.claim(now)}
+        send.side_effect = None
+        await worker.deliver(jobs[keys[3]])
+        assert await outcome(keys[3]) == "sent"
+        assert "15 мин" in send.await_args.args[1]
+        now = deadlines[4] + timedelta(minutes=15, seconds=1)
+        await worker.deliver(jobs[keys[4]])
+        assert await outcome(keys[4]) == "missed"
+
+        for _ in range(2):
+            await storage.queue_briefing(11, base.date(), base)
+        await asyncio.gather(
+            storage.queue_briefing(11, base.date(), base),
+            storage.queue_briefing(11, base.date(), base),
+        )
+        assert (
+            await pool.fetchval("SELECT count(*) FROM lab3_outbox WHERE kind='daily_briefing'") == 1
+        )
+        (job,) = await storage.claim(now)
+        await storage.set_briefing(11, False)
+        count = send.await_count
+        await worker.deliver(job)
+        assert await outcome(job["event_key"]) == "skipped"
+        assert send.await_count == count
+
+        trace = Trace()
+        with trace.activate(), span("router", "route"):
+            pass
+        await storage.save_trace(11, trace)
+        records = await storage.trace(11, trace.trace_id)
+        assert len(records) == 1 and records[0]["component"] == "router"
+        assert not await storage.trace(22, trace.trace_id)
+        assert "Личный текст" not in str(records)
+        assert records[0]["input_tokens"] is None
     finally:
         await pool.close()

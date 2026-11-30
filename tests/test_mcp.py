@@ -32,7 +32,12 @@ async def test_independent_mcp_discovery_resource_and_denied_write(mcp_server):
     async with Client(server) as client:
         gateway = ToolGateway(client, "s" * 48, 5)
         await gateway.discover()
-        assert set(gateway.tools) == {"get_weather", "get_schedule", "add_reminder"}
+        assert set(gateway.tools) == {
+            "get_weather",
+            "get_schedule",
+            "add_reminder",
+            "search_materials",
+        }
         for tool in gateway.tools.values():
             assert tool.input_schema["additionalProperties"] is False
             assert tool.output_schema is not None
@@ -41,6 +46,10 @@ async def test_independent_mcp_discovery_resource_and_denied_write(mcp_server):
         resource = await client.read_resource("schedule://current-week")
         week = json.loads(resource.contents[0].text)
         assert week["monday"] == "2026-12-28" and week["sunday"] == "2027-01-03"
+        catalog = json.loads(await gateway.read("materials://catalog"))
+        assert len(catalog["documents"]) >= 3
+        materials = await gateway.call("search_materials", {"query": "определение MCP"})
+        assert materials["matches"][0]["id"] == "mcp"
         denied = await client.call_tool(
             "add_reminder", {"text": "test", "remind_at": "2027-01-02T09:00:00+03:00"}
         )

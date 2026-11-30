@@ -5,3 +5,4 @@
 *.yaml text eol=lf
 *.md text eol=lf
 docs/evaluation/lab2-routing.json text eol=lf
+docs/evaluation/lab3-routing.json text eol=lf

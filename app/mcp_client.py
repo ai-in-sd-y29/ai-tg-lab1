@@ -1,5 +1,6 @@
 """MCP discovery и проверка контрактов; доверенные metadata отделены от arguments."""
 
+import asyncio
 import logging
 import secrets
 import sys
@@ -7,7 +8,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 import jsonschema
-from mcp import Client, StdioServerParameters
+from mcp import Client, StdioServerParameters, types
 
 from app.config import Settings
 from app.lab2_models import AgentError
@@ -22,20 +23,57 @@ class ToolGateway:
         self.tools = {}
         self.resources = []
         self.available = False
+        self._dirty = False
+        self._discovery_lock = asyncio.Lock()
+
+    async def notification(self, message):
+        if isinstance(message, types.ServerNotification) and message.root.method in {
+            "notifications/tools/list_changed",
+            "notifications/resources/list_changed",
+        }:
+            self._dirty = True
+        elif isinstance(message, Exception):
+            self.available = False
+
+    async def refresh(self):
+        if not self._dirty:
+            return
+        async with self._discovery_lock:
+            if self._dirty:
+                self._dirty = False
+                try:
+                    await self.discover()
+                except Exception:
+                    self.available = False
+                    self.tools, self.resources = {}, []
+                    self._dirty = True
+                    raise AgentError("mcp_unavailable") from None
 
     async def discover(self):
         tools = await self.client.list_tools()
         resources = await self.client.list_resources()
-        self.tools = {tool.name: tool for tool in tools.tools}
-        for tool in self.tools.values():
+        discovered = {tool.name: tool for tool in tools.tools}
+        for tool in discovered.values():
             if not tool.output_schema:
                 raise AgentError("missing_output_schema")
             jsonschema.Draft202012Validator.check_schema(tool.input_schema)
             jsonschema.Draft202012Validator.check_schema(tool.output_schema)
+        self.tools = discovered
         self.resources = [str(r.uri) for r in resources.resources]
-        if "schedule://current-week" not in self.resources:
-            raise AgentError("missing_resource")
         self.available = True
+
+    async def read(self, uri):
+        if not self.available or uri not in self.resources:
+            raise AgentError("unknown_resource")
+        try:
+            async with asyncio.timeout(self.timeout):
+                result = await self.client.read_resource(uri)
+            (content,) = result.contents
+            if str(content.uri) != uri or len(content.text) > 24_000:
+                raise ValueError
+            return content.text
+        except Exception:
+            raise AgentError("resource_unavailable") from None
 
     def schemas(self):
         if not self.available:
@@ -114,7 +152,9 @@ async def connect_gateway(settings: Settings):
         try:
             client = await stack.enter_async_context(
                 Client(
-                    server_parameters(settings, secret), read_timeout_seconds=settings.mcp_timeout
+                    server_parameters(settings, secret),
+                    read_timeout_seconds=settings.mcp_timeout,
+                    message_handler=gateway.notification,
                 )
             )
             gateway.client = client

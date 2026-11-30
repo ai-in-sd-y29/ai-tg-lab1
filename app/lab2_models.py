@@ -30,6 +30,14 @@ class NativeCall(StrictModel):
 ShortText = Annotated[str, Field(min_length=1, max_length=500)]
 
 
+class Place(StrictModel):
+    name: ShortText
+    country: str = Field(max_length=100)
+    admin1: str = Field(max_length=100)
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+
+
 class WeatherArgs(StrictModel):
     city: Annotated[str, Field(min_length=1, max_length=100)]
 

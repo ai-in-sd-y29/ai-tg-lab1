@@ -13,6 +13,7 @@ from app.lab2_models import (
     AgentError,
     Candidate,
     CurrentWeather,
+    Place,
     ScheduleArgs,
     ScheduleResult,
     WeatherArgs,
@@ -79,43 +80,75 @@ class WeatherService:
                 raise AgentError("weather_bad_response") from None
         raise AgentError("weather_unavailable")
 
-    async def weather(self, city: str) -> WeatherResult:
+    async def _places(self, city: str) -> list[dict]:
         city = WeatherArgs(city=city).city
+        qualifiers = [part.strip() for part in city.split(",")]
         try:
             data = await self.fetch(
                 "https://geocoding-api.open-meteo.com/v1/search",
-                {"name": city, "count": 10, "language": "ru"},
+                {"name": qualifiers[0], "count": 10, "language": "ru"},
             )
             places = data.get("results", [])
-            if not places:
-                return WeatherResult(status="not_found")
             if not isinstance(places, list):
-                raise AgentError("weather_bad_response")
-            qualifiers = [part.strip() for part in city.split(",")]
-            exact_matches = [
-                place for place in places if place["name"].casefold() == qualifiers[0].casefold()
-            ]
-            if exact_matches:
-                places = exact_matches
+                raise TypeError
+            exact = [p for p in places if p["name"].casefold() == qualifiers[0].casefold()]
+            places = exact or places
+            if len(qualifiers) >= 2:
+                country = qualifiers[1].casefold()
+                places = [
+                    p
+                    for p in places
+                    if country
+                    in {p.get("country", "").casefold(), p.get("country_code", "").casefold()}
+                ]
             if len(qualifiers) >= 3:
-                # Выбор страны и области из показанных кандидатов, без скрытого выбора первого.
                 places = [
                     p for p in places if p.get("admin1", "").casefold() == qualifiers[2].casefold()
                 ]
-                if not places:
-                    return WeatherResult(status="not_found")
-            candidates = [
-                Candidate(name=p["name"], country=p.get("country", ""), admin1=p.get("admin1", ""))
-                for p in places
-            ]
+            return places
+        except AgentError:
+            raise
+        except (ValueError, KeyError, TypeError):
+            raise AgentError("weather_bad_response") from None
+
+    @staticmethod
+    def _location(record):
+        try:
+            return Place(
+                name=record["name"],
+                country=record.get("country", ""),
+                admin1=record.get("admin1", ""),
+                latitude=float(record["latitude"]),
+                longitude=float(record["longitude"]),
+            )
+        except (ValueError, KeyError, TypeError):
+            raise AgentError("weather_bad_response") from None
+
+    async def geocode(self, city: str) -> list[Place]:
+        return [self._location(record) for record in await self._places(city)]
+
+    async def weather(self, city: str, location: Place | None = None) -> WeatherResult:
+        if location is None:
+            places = await self._places(city)
+            if not places:
+                return WeatherResult(status="not_found")
             if len(places) > 1:
-                return WeatherResult(status="ambiguous", candidates=candidates)
-            place = places[0]
+                return WeatherResult(
+                    status="ambiguous",
+                    candidates=[
+                        Candidate(
+                            name=p["name"], country=p.get("country", ""), admin1=p.get("admin1", "")
+                        )
+                        for p in places
+                    ],
+                )
+            location = self._location(places[0])
+        try:
             data = await self.fetch(
                 "https://api.open-meteo.com/v1/forecast",
                 {
-                    "latitude": float(place["latitude"]),
-                    "longitude": float(place["longitude"]),
+                    "latitude": location.latitude,
+                    "longitude": location.longitude,
                     "current": "temperature_2m,weather_code,wind_speed_10m",
                     "timezone": "auto",
                     "wind_speed_unit": "kmh",
@@ -127,9 +160,9 @@ class WeatherService:
             return WeatherResult(
                 status="ok",
                 current=CurrentWeather(
-                    city=place["name"],
-                    country=place.get("country", ""),
-                    admin1=place.get("admin1", ""),
+                    city=location.name,
+                    country=location.country,
+                    admin1=location.admin1,
                     temperature_c=current["temperature_2m"],
                     weather_code=current["weather_code"],
                     wind_speed=current["wind_speed_10m"],

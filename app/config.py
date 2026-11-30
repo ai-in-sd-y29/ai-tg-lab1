@@ -114,8 +114,9 @@ class Settings:
                     raise ConfigError(f"{name}: обязательная настройка не задана.")
             try:
                 endpoint = urlsplit(llm_url)
+                local_http = endpoint.scheme == "http" and endpoint.hostname in {"127.0.0.1", "::1"}
                 if (
-                    endpoint.scheme != "https"
+                    (endpoint.scheme != "https" and not local_http)
                     or not endpoint.hostname
                     or endpoint.username
                     or endpoint.password
@@ -125,7 +126,9 @@ class Settings:
                     raise ValueError
                 _ = endpoint.port
             except ValueError:
-                raise ConfigError("LLM_BASE_URL: нужен HTTPS-адрес без учётных данных.") from None
+                raise ConfigError(
+                    "LLM_BASE_URL: укажите HTTPS без учётных данных или HTTP по 127.0.0.1 / ::1."
+                ) from None
         from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
         schedule_timezone = value("SCHEDULE_TIMEZONE", "Europe/Moscow")

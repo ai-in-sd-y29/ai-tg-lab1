@@ -1,0 +1,56 @@
+{
+  "dataset_sha256": "3a1e058d8f5c467eb84ac775f886b148b14a74c326015ebda9d175e26fb39236",
+  "model": "Qwen3-1.7B-Q8_0",
+  "temperature": 0.0,
+  "max_tokens": 384,
+  "run_at": "2026-11-30T11:14:24.964215+00:00",
+  "correct": 3,
+  "total": 3,
+  "results": [
+    {
+      "id": "clarify_1",
+      "query": "Подготовь меня к завтрашнему дню.",
+      "expected_target": "clarify",
+      "actual_target": "clarify",
+      "confidence": 0.9,
+      "route_reason": "missing_domain",
+      "correct": true,
+      "result_status": "needs_clarification",
+      "tools": [],
+      "duration_ms": 2937,
+      "llm_calls": 1,
+      "input_tokens": 277,
+      "output_tokens": 45
+    },
+    {
+      "id": "clarify_2",
+      "query": "Сделай что-нибудь полезное.",
+      "expected_target": "clarify",
+      "actual_target": "clarify",
+      "confidence": 0.9,
+      "route_reason": "missing_domain",
+      "correct": true,
+      "result_status": "needs_clarification",
+      "tools": [],
+      "duration_ms": 4672,
+      "llm_calls": 1,
+      "input_tokens": 274,
+      "output_tokens": 74
+    },
+    {
+      "id": "clarify_3",
+      "query": "Расскажи, что для меня важно сегодня.",
+      "expected_target": "clarify",
+      "actual_target": "clarify",
+      "confidence": 0.8,
+      "route_reason": "missing_domain",
+      "correct": true,
+      "result_status": "needs_clarification",
+      "tools": [],
+      "duration_ms": 4500,
+      "llm_calls": 1,
+      "input_tokens": 275,
+      "output_tokens": 69
+    }
+  ]
+}
